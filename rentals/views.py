@@ -1,10 +1,17 @@
 import base64
+import binascii
+import re
+import mimetypes
+from io import BytesIO
+from PIL import Image, UnidentifiedImageError
 from django.shortcuts import render, redirect, get_object_or_404
+from django.http import FileResponse, Http404
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
 from django.contrib.auth import login
 from django.contrib import messages
 from django.utils import timezone
+from django.db import IntegrityError, OperationalError, transaction
 from django.db.models import Sum, F, ExpressionWrapper, fields, Q, Count
 from django.core.files.base import ContentFile
 from django.contrib.auth.models import User
@@ -48,58 +55,68 @@ def dashboard(request):
 
         # START RIDE LOGIC
         if action == "start" and not active_rental:
-            if bikes_remaining > 0:
-                # Capture the Live Photo string from the hidden input
-                image_data = request.POST.get('captured_image')
-                photo_file = None
-                
-                if image_data and ';base64,' in image_data:
-                    format, imgstr = image_data.split(';base64,')
-                    ext = format.split('/')[-1]
-                    photo_file = ContentFile(
-                        base64.b64decode(imgstr), 
-                        name=f"id_{request.user.id}_{timezone.now().strftime('%Y%m%d%H%M%S')}.{ext}"
-                    )
-
-                # Assign the first available physical bike
-                selected_bike = available_bikes.first()
-                
-                Rental.objects.create(
-                    customer=request.user,
-                    bike=selected_bike,
-                    national_id=request.POST.get('national_id'),
-                    registration_number=request.POST.get('reg_number'),
-                    student_photo=photo_file,
-                    start_time=timezone.now(),
-                    is_active=True
-                )
-                
-                # Mark bike as "In Use"
-                selected_bike.is_available = False
-                selected_bike.save()
+            national_id = request.POST.get('national_id', '').strip()
+            registration_number = request.POST.get('reg_number', '').strip()
+            image_data = request.POST.get('captured_image', '')
+            photo_file = None
+            if not national_id or not registration_number or len(national_id) > 20 or len(registration_number) > 50:
+                messages.error(request, "Enter a National ID (up to 20 characters) and registration number (up to 50 characters).")
+                return redirect('dashboard')
+            if not image_data:
+                messages.error(request, "Capture a verification photo before starting a ride.")
+                return redirect('dashboard')
+            if image_data:
+                match = re.fullmatch(r'data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)', image_data)
+                try:
+                    if not match or len(image_data) > 7_000_000:
+                        raise ValueError
+                    photo_bytes = base64.b64decode(match.group(2), validate=True)
+                    if not photo_bytes or len(photo_bytes) > 5 * 1024 * 1024:
+                        raise ValueError
+                    with Image.open(BytesIO(photo_bytes)) as image:
+                        expected_format = {'jpeg': 'JPEG', 'png': 'PNG', 'webp': 'WEBP'}[match.group(1)]
+                        if image.format != expected_format or image.width > 4000 or image.height > 4000:
+                            raise ValueError
+                        image.verify()
+                except (ValueError, binascii.Error, UnidentifiedImageError, Image.DecompressionBombError, OSError):
+                    messages.error(request, "Photo must be a valid JPEG, PNG, or WebP image under 5 MB.")
+                    return redirect('dashboard')
+                ext = {'jpeg': 'jpg', 'png': 'png', 'webp': 'webp'}[match.group(1)]
+                photo_file = ContentFile(photo_bytes, name=f"id_{request.user.id}_{timezone.now():%Y%m%d%H%M%S}.{ext}")
+            try:
+                with transaction.atomic():
+                    selected_bike = Bike.objects.select_for_update().filter(is_available=True, needs_maintenance=False).order_by('pk').first()
+                    if selected_bike is None:
+                        messages.error(request, "Sorry, no bikes available at the moment!")
+                        return redirect('dashboard')
+                    Rental.objects.create(customer=request.user, bike=selected_bike,
+                        national_id=national_id, registration_number=registration_number,
+                        student_photo=photo_file, start_time=timezone.now(), is_active=True)
+                    selected_bike.is_available = False
+                    selected_bike.save(update_fields=['is_available'])
                 messages.success(request, f"Ride started with Bike {selected_bike.bike_number}!")
-            else:
-                messages.error(request, "Sorry, no bikes available at the moment!")
+            except (IntegrityError, OperationalError):
+                messages.error(request, "A ride is already active for your account or the selected bike. Refresh and try again.")
 
         # STOP RIDE LOGIC
         elif action == "stop" and active_rental:
-            active_rental.end_time = timezone.now()
-            active_rental.is_active = False
-            # Triggers the KES 70/hr math from models.py
-            active_rental.total_cost = active_rental.calculate_cost() 
-            active_rental.save()
-            
-            # Release the bike back to the station
-            if active_rental.bike:
-                active_rental.bike.is_available = True
-                active_rental.bike.save()
-            
-            # Update UserProfile stats
-            profile, created = UserProfile.objects.get_or_create(user=request.user)
-            profile.total_rides += 1
-            profile.save()
-
-            return redirect('receipt', rental_id=active_rental.id)
+            with transaction.atomic():
+                active_rental = Rental.objects.select_for_update().filter(
+                    pk=active_rental.pk, customer=request.user, is_active=True
+                ).first()
+                if active_rental:
+                    active_rental.end_time = timezone.now()
+                    active_rental.is_active = False
+                    active_rental.total_cost = active_rental.calculate_cost()
+                    active_rental.save(update_fields=['end_time', 'is_active', 'total_cost'])
+                    if active_rental.bike:
+                        active_rental.bike.is_available = not active_rental.bike.needs_maintenance
+                        active_rental.bike.save(update_fields=['is_available'])
+                    profile, _ = UserProfile.objects.get_or_create(user=request.user)
+                    profile.total_rides += 1
+                    profile.save(update_fields=['total_rides'])
+            if active_rental:
+                return redirect('receipt', rental_id=active_rental.pk)
 
         return redirect('dashboard')
 
@@ -114,11 +131,16 @@ def dashboard(request):
 @login_required
 def profile(request):
     ride_history = Rental.objects.filter(customer=request.user, is_active=False).order_by('-end_time')
-    total_spent = ride_history.aggregate(Sum('total_cost'))['total_cost__sum'] or 0
+    totals = ride_history.aggregate(
+        paid=Sum('total_cost', filter=Q(is_paid=True)),
+        outstanding=Sum('total_cost', filter=Q(is_paid=False)),
+    )
+    total_spent = totals['paid'] or 0
     
     return render(request, 'rentals/profile.html', {
         'ride_history': ride_history,
-        'total_spent': total_spent
+        'total_spent': total_spent,
+        'outstanding_total': totals['outstanding'] or 0,
     })
 
 
@@ -128,6 +150,17 @@ def receipt(request, rental_id):
     # Security: Ensure students can ONLY see their own receipts
     rental = get_object_or_404(Rental, id=rental_id, customer=request.user)
     return render(request, 'rentals/receipt.html', {'rental': rental})
+
+
+@login_required
+def rental_photo(request, rental_id):
+    rental = get_object_or_404(Rental, pk=rental_id)
+    if rental.customer_id != request.user.id and not request.user.is_staff:
+        raise Http404
+    if not rental.student_photo:
+        raise Http404
+    content_type = mimetypes.guess_type(rental.student_photo.name)[0] or 'application/octet-stream'
+    return FileResponse(rental.student_photo.open('rb'), content_type=content_type)
 
 
 # --- 5. MONTHLY LEADERBOARD ---

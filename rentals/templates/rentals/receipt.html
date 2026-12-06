@@ -24,16 +24,16 @@
             
             <div class="text-start">
                 <p><strong>Student:</strong> {{ rental.customer.username }}</p>
-                <p><strong>Reg No:</strong> {{ rental.uni_reg_number }}</p>
+                <p><strong>Reg No:</strong> {{ rental.registration_number }}</p>
                 <p><strong>Date:</strong> {{ rental.end_time|date:"D, d M Y" }}</p>
                 <p><strong>Duration:</strong> {{ rental.start_time|timesince:rental.end_time }}</p>
                 <hr>
-                <h4 class="text-center">Total Paid: <strong>{{ rental.total_cost }}</strong></h4>
+                <h4 class="text-center">Amount: <strong>KES {{ rental.total_cost }}</strong></h4>
             </div>
 
             <div class="mt-3">
                 {% if rental.is_paid %}
-                    <div class="alert alert-success">✅ PAYMENT CONFIRMED</div>
+                    <div class="alert alert-success">✅ PAYMENT CONFIRMED{% if rental.payment_method %}<br>{{ rental.get_payment_method_display }}{% endif %}{% if rental.payment_reference %}<br>Ref: {{ rental.payment_reference }}{% endif %}</div>
                 {% else %}
                     <div class="alert alert-warning">⏳ PAYMENT PENDING</div>
                 {% endif %}

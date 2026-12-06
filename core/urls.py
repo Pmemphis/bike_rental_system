@@ -10,7 +10,8 @@ from rentals.views import (
     register, 
     receipt, 
     profile, 
-    leaderboard
+    leaderboard,
+    rental_photo,
 )
 
 urlpatterns = [
@@ -23,6 +24,7 @@ urlpatterns = [
     path('profile/', profile, name='profile'),
     path('receipt/<int:rental_id>/', receipt, name='receipt'),
     path('leaderboard/', leaderboard, name='leaderboard'),
+    path('rentals/<int:rental_id>/photo/', rental_photo, name='rental_photo'),
 
     # 3. Authentication (Login/Logout)
     path('login/', auth_views.LoginView.as_view(template_name='rentals/login.html'), name='login'),
@@ -47,7 +49,3 @@ urlpatterns = [
 # This allows the "Live Photos" to be served and viewed in the Admin panel
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
-else:
-    # On Render/Production, this ensures media is still accessible
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
-    urlpatterns += static(settings.STATIC_URL, document_root=settings.STATIC_ROOT)

@@ -1,6 +1,9 @@
 from django.db import models
+from django.db.models import Q
 from django.contrib.auth.models import User
 from django.utils import timezone
+from decimal import Decimal, ROUND_HALF_UP
+import math
 
 class Bike(models.Model):
     """Tracks individual physical bicycles in the fleet."""
@@ -29,23 +32,30 @@ class Rental(models.Model):
     is_active = models.BooleanField(default=True)
     total_cost = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     is_paid = models.BooleanField(default=False)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    payment_method = models.CharField(max_length=20, blank=True, choices=[('cash', 'Cash'), ('mpesa', 'M-Pesa'), ('card', 'Card'), ('other', 'Other')])
+    payment_reference = models.CharField(max_length=100, blank=True)
 
     class Meta:
         ordering = ['-start_time']
+        constraints = [
+            models.UniqueConstraint(fields=['customer'], condition=Q(is_active=True), name='one_active_rental_per_customer'),
+            models.UniqueConstraint(fields=['bike'], condition=Q(is_active=True), name='one_active_rental_per_bike'),
+        ]
 
     def calculate_duration(self):
         """Returns duration in minutes."""
         if self.end_time:
             diff = self.end_time - self.start_time
-            return max(1, int(diff.total_seconds() / 60))
+            return max(1, math.ceil(diff.total_seconds() / 60))
         return 0
 
     def calculate_cost(self):
         """Calculates cost based on KES 70 per hour (pro-rated)."""
         duration_minutes = self.calculate_duration()
         # Rate: 70 / 60 per minute
-        cost = (duration_minutes / 60) * 70
-        return round(max(10.00, cost), 2) # Minimum charge of 10 KES
+        cost = (Decimal(duration_minutes) * Decimal('70') / Decimal('60')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return max(Decimal('10.00'), cost)  # Minimum charge of 10 KES
 
     def __str__(self):
         return f"{self.customer.username} - {self.bike.bike_number if self.bike else 'No Bike'}"
@@ -58,3 +68,18 @@ class UserProfile(models.Model):
 
     def __str__(self):
         return self.user.username
+
+
+class BikeMaintenanceRecord(models.Model):
+    bike = models.ForeignKey(Bike, on_delete=models.CASCADE, related_name='maintenance_records')
+    note = models.TextField()
+    reported_at = models.DateTimeField(default=timezone.now)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    reported_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL)
+
+    class Meta:
+        ordering = ['-reported_at']
+
+    def __str__(self):
+        state = 'Resolved' if self.resolved_at else 'Open'
+        return f'{self.bike.bike_number} - {state} ({self.reported_at:%Y-%m-%d})'
