@@ -1,28 +1,31 @@
+{% load static %}
 <!doctype html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Bike Rental · Admin portal</title>
+    <meta name="theme-color" content="#173c30">
+    <title>Administration · Bike Rental</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="{% static 'rentals/css/portal.css' %}" rel="stylesheet">
 </head>
-<body class="bg-light">
-<nav class="navbar navbar-dark bg-dark"><div class="container">
-    <a class="navbar-brand" href="{% url 'manager_portal' %}">Bike Rental · Admin portal</a>
+<body>
+<nav class="navbar navbar-dark"><div class="container">
+    <a class="navbar-brand" href="{% url 'manager_portal' %}"><span class="brand-mark">↗</span><span>BIKE RENTAL<span class="d-block small fw-normal opacity-75">MANAGEMENT</span></span></a>
     <div class="d-flex gap-2"><a class="btn btn-sm btn-outline-light" href="{% url 'dashboard' %}">Staff counter</a>
         <form method="post" action="{% url 'logout' %}" class="m-0">{% csrf_token %}<button class="btn btn-sm btn-outline-light">Log out</button></form></div>
 </div></nav>
 <main class="container py-4">
     {% for message in messages %}<div class="alert {% if message.tags == 'error' %}alert-danger{% else %}alert-{{ message.tags|default:'info' }}{% endif %}">{{ message }}</div>{% endfor %}
-    <h1 class="h3">Administration</h1><p class="text-muted">Fleet status, daily performance, and recent rentals.</p>
+    <div class="page-heading"><div><span class="eyebrow">Management overview</span><h1>Good day, {{ request.user.get_short_name|default:request.user.username }}</h1><p class="page-subtitle">A clear view of your fleet, collections and the latest rental activity.</p></div><span class="badge text-bg-success">System online</span></div>
     <div class="row g-3 mb-4">
-        <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body"><div class="text-muted">Fleet</div><strong class="fs-3">{{ bike_count }}</strong><div>{{ available_count }} available</div></div></div></div>
-        <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body"><div class="text-muted">Bikes out now</div><strong class="fs-3">{{ active_count }}</strong></div></div></div>
-        <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body"><div class="text-muted">Returns today</div><strong class="fs-3">{{ today_rental_count }}</strong></div></div></div>
-        <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body"><div class="text-muted">Collected today</div><strong class="fs-3">KES {{ today_collected|floatformat:0 }}</strong><div>Gross KES {{ today_gross|floatformat:0 }}</div></div></div></div>
+        <div class="col-6 col-lg-3"><div class="metric-card"><div class="metric-label">FLEET SIZE</div><strong class="metric-value">{{ bike_count }}</strong><div class="metric-foot">{{ available_count }} ready to rent</div></div></div>
+        <div class="col-6 col-lg-3"><div class="metric-card"><div class="metric-label">CURRENTLY OUT</div><strong class="metric-value">{{ active_count }}</strong><div class="metric-foot">Bikes with customers</div></div></div>
+        <div class="col-6 col-lg-3"><div class="metric-card"><div class="metric-label">RETURNS TODAY</div><strong class="metric-value">{{ today_rental_count }}</strong><div class="metric-foot">Completed rides</div></div></div>
+        <div class="col-6 col-lg-3"><div class="metric-card"><div class="metric-label">COLLECTED TODAY</div><strong class="metric-value metric-currency">KES {{ today_collected|floatformat:0 }}</strong><div class="metric-foot">Gross fees KES {{ today_gross|floatformat:0 }}</div></div></div>
     </div>
-    <section class="card mb-4"><div class="card-header fw-semibold">Fleet management</div><div class="card-body">
-        <form method="post" action="{% url 'manager_add_bike' %}" class="row g-2 mb-4">{% csrf_token %}<div class="col-sm-5">{{ bike_form.bike_number }}</div><div class="col-auto"><button class="btn btn-primary">Add bike</button></div></form>
+    <section class="card mb-4"><div class="card-header"><div class="section-title"><span class="step-number">↗</span><span class="fw-bold">Fleet management<span class="section-caption">Add bikes and keep availability up to date.</span></span></div></div><div class="card-body">
+        <form method="post" action="{% url 'manager_add_bike' %}" class="add-bike-form mb-4">{% csrf_token %}<div class="bike-input"><label class="form-label" for="{{ bike_form.bike_number.id_for_label }}">Add a bike to your fleet</label>{{ bike_form.bike_number }}</div><button class="btn btn-primary">Add bike <span aria-hidden="true">+</span></button></form>
         <div class="table-responsive"><table class="table align-middle"><thead><tr><th>Bike</th><th>Status</th><th>Management</th></tr></thead><tbody>
         {% for bike in fleet %}<tr><td>{{ bike.bike_number }}</td><td>{% if bike.needs_maintenance %}<span class="badge text-bg-danger">Maintenance</span>{% elif bike.is_available %}<span class="badge text-bg-success">Available</span>{% else %}<span class="badge text-bg-primary">Out with customer</span>{% endif %}</td><td>
             {% if bike.needs_maintenance %}<form method="post" action="{% url 'manager_set_maintenance' bike.id %}">{% csrf_token %}<input type="hidden" name="action" value="clear"><button class="btn btn-sm btn-outline-success">Mark repaired</button></form>
@@ -30,7 +33,7 @@
             {% else %}<form method="post" action="{% url 'manager_set_maintenance' bike.id %}">{% csrf_token %}<input type="hidden" name="action" value="mark"><button class="btn btn-sm btn-outline-danger">Mark for maintenance</button></form>{% endif %}
         </td></tr>{% empty %}<tr><td colspan="3" class="text-muted">No bikes in the fleet yet.</td></tr>{% endfor %}</tbody></table></div>
     </div></section>
-    <section class="card"><div class="card-header fw-semibold">Recent rentals</div><div class="table-responsive"><table class="table table-striped align-middle mb-0"><thead><tr><th>Customer</th><th>Bike</th><th>Departure</th><th>Return</th><th>Fee</th><th>Discount</th><th>Payment</th></tr></thead><tbody>
+    <section class="card"><div class="card-header"><div class="section-title"><span class="step-number">↻</span><span class="fw-bold">Recent rentals<span class="section-caption">Latest 50 rides across the counter.</span></span></div></div><div class="table-responsive"><table class="table table-striped align-middle mb-0"><thead><tr><th>Customer</th><th>Bike</th><th>Departure</th><th>Return</th><th>Fee</th><th>Discount</th><th>Payment</th></tr></thead><tbody>
     {% for rental in rentals %}<tr><td>{{ rental.display_customer }}</td><td>{{ rental.bike.bike_number|default:'—' }}</td><td>{{ rental.start_time|date:'d M Y H:i' }}</td><td>{{ rental.end_time|date:'d M Y H:i'|default:'In progress' }}</td><td>KES {{ rental.total_cost|floatformat:0 }}</td><td>KES {{ rental.discount_amount|floatformat:0 }}</td><td>{{ rental.get_payment_status_display }}{% if rental.payment_method %} · {{ rental.get_payment_method_display }}{% endif %}</td></tr>
     {% empty %}<tr><td colspan="7" class="text-muted">No rentals recorded.</td></tr>{% endfor %}</tbody></table></div></section>
 </main>
