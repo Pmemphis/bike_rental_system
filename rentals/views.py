@@ -3,13 +3,15 @@ import mimetypes
 
 from django.contrib import messages
 from django.contrib.admin.views.decorators import staff_member_required
+from django.contrib.auth.decorators import user_passes_test
 from django.db import IntegrityError, OperationalError, transaction
+from django.db.models import Sum
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
-from .forms import DiscountForm, StaffCheckoutForm
+from .forms import AdminBikeForm, DiscountForm, StaffCheckoutForm
 from .models import Bike, Rental
 from .mpesa import MpesaError, initiate_stk_push
 
@@ -36,6 +38,69 @@ def work_dashboard(request):
         'awaiting_close': awaiting_close,
         'available_bikes_count': Bike.objects.filter(is_available=True, needs_maintenance=False).count(),
     })
+
+
+@user_passes_test(lambda user: user.is_authenticated and user.is_superuser, login_url='login')
+def manager_portal(request):
+    today = timezone.localdate()
+    completed_today = Rental.objects.filter(staff_workflow=True, end_time__date=today)
+    paid_today = completed_today.filter(payment_status='paid').aggregate(
+        gross=Sum('total_cost'), discounts=Sum('discount_amount'),
+    )
+    fleet = Bike.objects.all().order_by('bike_number')
+    active_bike_ids = set(Rental.objects.filter(staff_workflow=True, is_active=True).values_list('bike_id', flat=True))
+    rentals = Rental.objects.filter(staff_workflow=True).select_related('bike').order_by('-start_time')[:50]
+    return render(request, 'rentals/manager_portal.html', {
+        'bike_form': AdminBikeForm(),
+        'fleet': fleet,
+        'active_bike_ids': active_bike_ids,
+        'rentals': rentals,
+        'bike_count': fleet.count(),
+        'available_count': fleet.filter(is_available=True, needs_maintenance=False).count(),
+        'active_count': Rental.objects.filter(staff_workflow=True, is_active=True).count(),
+        'today_rental_count': completed_today.count(),
+        'today_gross': completed_today.aggregate(total=Sum('total_cost'))['total'] or 0,
+        'today_collected': (paid_today['gross'] or 0) - (paid_today['discounts'] or 0),
+    })
+
+
+@user_passes_test(lambda user: user.is_authenticated and user.is_superuser, login_url='login')
+def manager_add_bike(request):
+    if request.method == 'POST':
+        form = AdminBikeForm(request.POST)
+        if form.is_valid():
+            form.save()
+            messages.success(request, 'Bike added to the fleet.')
+            return redirect('manager_portal')
+        for errors in form.errors.values():
+            for error in errors:
+                messages.error(request, error)
+    return redirect('manager_portal')
+
+
+@user_passes_test(lambda user: user.is_authenticated and user.is_superuser, login_url='login')
+def manager_set_maintenance(request, bike_id):
+    if request.method != 'POST':
+        return redirect('manager_portal')
+    with transaction.atomic():
+        bike = Bike.objects.select_for_update().filter(pk=bike_id).first()
+        if not bike:
+            messages.error(request, 'Bike not found.')
+            return redirect('manager_portal')
+        action = request.POST.get('action')
+        if action == 'mark' and Rental.objects.filter(bike=bike, staff_workflow=True, is_active=True).exists():
+            messages.error(request, 'A bike in use cannot be marked for maintenance.')
+        elif action in ('mark', 'clear'):
+            bike.needs_maintenance = action == 'mark'
+            if action == 'mark':
+                bike.is_available = False
+            else:
+                bike.is_available = True
+            bike.save(update_fields=['needs_maintenance', 'is_available'])
+            messages.success(request, f'Bike {bike.bike_number} maintenance status updated.')
+        else:
+            messages.error(request, 'Unknown maintenance action.')
+    return redirect('manager_portal')
 
 
 @staff_member_required(login_url='login')
@@ -114,8 +179,8 @@ def staff_payment(request, rental_id):
         phone = form.cleaned_data['payment_phone'] or rental.rider_phone
         if amount_to_pay > rental.total_cost:
             form.add_error('amount_to_pay', 'Amount to pay cannot exceed the gross fee.')
-        elif action not in ('save_discount', 'send_stk'):
-            form.add_error(None, 'Choose save amount or send the STK prompt.')
+        elif action not in ('save_discount', 'send_stk', 'record_cash'):
+            form.add_error(None, 'Choose save amount, record cash, or send the STK prompt.')
         elif action == 'send_stk' and not phone:
             form.add_error('payment_phone', 'Enter the customer’s M-Pesa phone number.')
         elif rental.payment_status == 'pending':
@@ -126,11 +191,12 @@ def staff_payment(request, rental_id):
             previous_phone = rental.payment_phone
             rental.discount_amount = rental.total_cost - amount_to_pay
             rental.payment_phone = phone
-            rental.is_paid = rental.amount_due == 0
+            record_cash = action == 'record_cash' and rental.amount_due > 0
             send_push = action == 'send_stk' and rental.amount_due > 0
-            rental.payment_status = 'pending' if send_push else ('waived' if rental.amount_due == 0 else 'due')
+            rental.is_paid = rental.amount_due == 0 or record_cash
+            rental.payment_status = 'pending' if send_push else ('paid' if record_cash else ('waived' if rental.amount_due == 0 else 'due'))
             rental.paid_at = timezone.now() if rental.is_paid else None
-            rental.payment_method = ''
+            rental.payment_method = 'cash' if record_cash else ''
             rental.payment_reference = ''
             rental.mpesa_result_desc = ('Sending STK prompt.' if send_push else
                                         'Full discount; no payment due.' if rental.is_paid else '')
@@ -172,6 +238,8 @@ def staff_payment(request, rental_id):
                         'mpesa_merchant_request_id', 'mpesa_result_desc',
                     ])
                     messages.success(request, 'STK prompt sent. The customer must approve it on their phone.')
+            elif record_cash:
+                messages.success(request, f'Cash payment of KES {amount_to_pay} recorded. Return the held documents to finish the rental.')
             else:
                 messages.success(request, 'Amount saved. The discount is shown next to the gross fee.')
             return redirect('dashboard')

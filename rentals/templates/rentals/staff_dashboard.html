@@ -12,7 +12,7 @@
         <a class="navbar-brand" href="{% url 'dashboard' %}">Bike Rental Counter</a>
         <div class="d-flex gap-3 align-items-center text-white">
             <span>{{ request.user.get_full_name|default:request.user.username }}</span>
-            <a class="btn btn-sm btn-outline-light" href="{% url 'admin:index' %}">Fleet Admin</a>
+            {% if request.user.is_superuser %}<a class="btn btn-sm btn-outline-light" href="{% url 'manager_portal' %}">Admin portal</a>{% endif %}
             <form method="post" action="{% url 'logout' %}" class="m-0">{% csrf_token %}<button class="btn btn-sm btn-outline-light">Log out</button></form>
         </div>
     </div>
@@ -78,7 +78,7 @@
                         <p class="mb-1">Duration: {{ rental.calculate_duration }} minutes</p>
                         <p class="mb-1">Gross fee: <strong>KES {{ rental.total_cost }}</strong> · Discount: <strong>KES {{ rental.discount_amount }}</strong> · Due: <strong>KES {{ rental.amount_due }}</strong></p>
                         <p class="small text-muted mb-0">Documents held: {{ rental.documents_received }}</p>
-                        <p class="small mb-0">Payment status: {{ rental.get_payment_status_display }}{% if rental.mpesa_result_desc %} · {{ rental.mpesa_result_desc }}{% endif %}</p>
+                        <p class="small mb-0">Payment status: {{ rental.get_payment_status_display }}{% if rental.payment_method %} · {{ rental.get_payment_method_display }}{% endif %}{% if rental.mpesa_result_desc %} · {{ rental.mpesa_result_desc }}{% endif %}</p>
                         {% if rental.payment_reference %}<p class="small mb-0">M-Pesa receipt: {{ rental.payment_reference }}</p>{% endif %}
                     </div>
                     {% if rental.payment_status == 'paid' or rental.payment_status == 'waived' %}
@@ -95,6 +95,7 @@
                         <input class="form-control mb-2" id="phone-{{ rental.id }}" type="tel" name="payment_phone" value="{{ rental.payment_form.payment_phone.value|default:rental.rider_phone }}" placeholder="0712345678" {% if rental.payment_status == 'pending' %}disabled{% endif %}>
                         <div class="d-flex gap-2">
                             <button class="btn btn-outline-secondary" name="action" value="save_discount" {% if rental.payment_status == 'pending' %}disabled{% endif %}>Save discount</button>
+                            <button class="btn btn-success" name="action" value="record_cash" {% if rental.payment_status == 'pending' %}disabled{% endif %}>Record cash payment</button>
                             <button class="btn btn-primary" name="action" value="send_stk" {% if rental.payment_status == 'pending' %}disabled{% endif %}>Send STK Push</button>
                         </div>
                         {% if rental.payment_status == 'pending' %}<div class="small text-primary mt-2">Waiting for the customer to approve the prompt. Refresh this page after approval.</div>{% endif %}

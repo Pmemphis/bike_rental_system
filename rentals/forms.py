@@ -77,3 +77,14 @@ class DiscountForm(forms.Form):
         if not phone.isdigit() or len(phone) != 12 or not phone.startswith('254'):
             raise forms.ValidationError('Enter a Kenyan M-Pesa number, for example 0712345678.')
         return phone
+
+
+class AdminBikeForm(forms.ModelForm):
+    class Meta:
+        model = Bike
+        fields = ('bike_number',)
+        labels = {'bike_number': 'Bike number'}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['bike_number'].widget.attrs.update({'class': 'form-control', 'placeholder': 'BK-007'})
