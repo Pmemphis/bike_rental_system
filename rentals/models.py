@@ -17,8 +17,15 @@ class Bike(models.Model):
 
 class Rental(models.Model):
     """Handles the full lifecycle of a student's ride."""
-    customer = models.ForeignKey(User, on_delete=models.CASCADE, related_name='rentals')
+    customer = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='rentals')
     bike = models.ForeignKey(Bike, on_delete=models.SET_NULL, null=True, blank=True)
+
+    # Counter workflow: renters do not need accounts; staff record their details.
+    staff_workflow = models.BooleanField(default=False)
+    rider_name = models.CharField(max_length=120, blank=True)
+    rider_phone = models.CharField(max_length=20, blank=True)
+    documents_received = models.TextField(blank=True)
+    documents_returned_at = models.DateTimeField(null=True, blank=True)
     
     # Identity Verification Fields
     national_id = models.CharField(max_length=20)
@@ -35,6 +42,15 @@ class Rental(models.Model):
     paid_at = models.DateTimeField(null=True, blank=True)
     payment_method = models.CharField(max_length=20, blank=True, choices=[('cash', 'Cash'), ('mpesa', 'M-Pesa'), ('card', 'Card'), ('other', 'Other')])
     payment_reference = models.CharField(max_length=100, blank=True)
+    discount_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    payment_status = models.CharField(max_length=12, choices=[
+        ('due', 'Due'), ('pending', 'STK pending'), ('paid', 'Paid'),
+        ('failed', 'Payment failed'), ('waived', 'Waived'),
+    ], default='due')
+    payment_phone = models.CharField(max_length=20, blank=True)
+    mpesa_checkout_request_id = models.CharField(max_length=100, blank=True, db_index=True)
+    mpesa_merchant_request_id = models.CharField(max_length=100, blank=True)
+    mpesa_result_desc = models.CharField(max_length=255, blank=True)
 
     class Meta:
         ordering = ['-start_time']
@@ -51,14 +67,25 @@ class Rental(models.Model):
         return 0
 
     def calculate_cost(self):
-        """Calculates cost based on KES 70 per hour (pro-rated)."""
+        """Calculate a whole-shilling charge for M-Pesa STK Push."""
         duration_minutes = self.calculate_duration()
-        # Rate: 70 / 60 per minute
-        cost = (Decimal(duration_minutes) * Decimal('70') / Decimal('60')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        return max(Decimal('10.00'), cost)  # Minimum charge of 10 KES
+        cost = (Decimal(duration_minutes) * Decimal('70') / Decimal('60')).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+        return max(Decimal('10'), cost)
+
+    @property
+    def amount_due(self):
+        return max(Decimal('0'), self.total_cost - self.discount_amount)
+
+    @property
+    def display_customer(self):
+        if self.rider_name:
+            return self.rider_name
+        if self.customer:
+            return self.customer.get_full_name() or self.customer.username
+        return 'Walk-in customer'
 
     def __str__(self):
-        return f"{self.customer.username} - {self.bike.bike_number if self.bike else 'No Bike'}"
+        return f"{self.display_customer} - {self.bike.bike_number if self.bike else 'No Bike'}"
 
 class UserProfile(models.Model):
     """Extends the User model for extra student-specific data."""

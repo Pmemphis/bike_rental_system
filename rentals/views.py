@@ -1,184 +1,264 @@
-import base64
-import binascii
-import re
+import json
 import mimetypes
-from io import BytesIO
-from PIL import Image, UnidentifiedImageError
-from django.shortcuts import render, redirect, get_object_or_404
-from django.http import FileResponse, Http404
-from django.contrib.auth.decorators import login_required
-from django.contrib.auth.forms import UserCreationForm
-from django.contrib.auth import login
+
 from django.contrib import messages
-from django.utils import timezone
+from django.contrib.admin.views.decorators import staff_member_required
 from django.db import IntegrityError, OperationalError, transaction
-from django.db.models import Sum, F, ExpressionWrapper, fields, Q, Count
-from django.core.files.base import ContentFile
-from django.contrib.auth.models import User
-from .models import Rental, Bike, UserProfile
+from django.http import FileResponse, Http404, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
 
-# --- 1. REGISTRATION & SECURITY ---
-def register(request):
-    if request.method == 'POST':
-        form = UserCreationForm(request.POST)
-        t_and_c = request.POST.get('terms_accepted') # Checkbox from HTML
-        
-        if form.is_valid():
-            if not t_and_c:
-                messages.error(request, "You must agree to the Terms and Conditions to register.")
-            else:
-                user = form.save()
-                # Create the UserProfile automatically upon registration
-                UserProfile.objects.get_or_create(user=user)
-                login(request, user)
+from .forms import DiscountForm, StaffCheckoutForm
+from .models import Bike, Rental
+from .mpesa import MpesaError, initiate_stk_push
+
+
+@staff_member_required(login_url='login')
+def work_dashboard(request):
+    active_rentals = Rental.objects.filter(
+        staff_workflow=True, is_active=True,
+    ).select_related('bike').order_by('start_time')
+    awaiting_close = list(Rental.objects.filter(
+        staff_workflow=True,
+        is_active=False,
+        end_time__isnull=False,
+        documents_returned_at__isnull=True,
+    ).select_related('bike').order_by('-end_time'))
+    for rental in awaiting_close:
+        rental.payment_form = DiscountForm(initial={
+            'amount_to_pay': rental.amount_due,
+            'payment_phone': rental.payment_phone or rental.rider_phone,
+        })
+    return render(request, 'rentals/staff_dashboard.html', {
+        'checkout_form': StaffCheckoutForm(),
+        'active_rentals': active_rentals,
+        'awaiting_close': awaiting_close,
+        'available_bikes_count': Bike.objects.filter(is_available=True, needs_maintenance=False).count(),
+    })
+
+
+@staff_member_required(login_url='login')
+def staff_checkout(request):
+    if request.method != 'POST':
+        return redirect('dashboard')
+    form = StaffCheckoutForm(request.POST)
+    if not form.is_valid():
+        for errors in form.errors.values():
+            for error in errors:
+                messages.error(request, error)
+        return redirect('dashboard')
+    try:
+        with transaction.atomic():
+            bike = Bike.objects.select_for_update().get(pk=form.cleaned_data['bike'].pk)
+            if not bike.is_available or bike.needs_maintenance:
+                messages.error(request, 'That bike is no longer available. Select another bike.')
                 return redirect('dashboard')
-    else:
-        form = UserCreationForm()
-    return render(request, 'rentals/register.html', {'form': form})
+            rental = form.save(commit=False)
+            rental.customer = None
+            rental.bike = bike
+            rental.staff_workflow = True
+            rental.start_time = timezone.now()
+            rental.is_active = True
+            rental.total_cost = 0
+            rental.save()
+            bike.is_available = False
+            bike.save(update_fields=['is_available'])
+        messages.success(request, f'{rental.rider_name} checked out Bike {bike.bike_number}. Departure time recorded.')
+    except (Bike.DoesNotExist, IntegrityError, OperationalError):
+        messages.error(request, 'The bike could not be checked out. Refresh and try again.')
+    return redirect('dashboard')
 
 
-# --- 2. MAIN DASHBOARD (Start/Stop Ride) ---
-@login_required
-def dashboard(request):
-    # Get current user's active ride
-    active_rental = Rental.objects.filter(customer=request.user, is_active=True).first()
-    
-    # Inventory Logic from the Bike Model
-    available_bikes = Bike.objects.filter(is_available=True, needs_maintenance=False)
-    bikes_remaining = available_bikes.count()
-    
-    # Recent ride for receipt shortcut
-    last_rental = Rental.objects.filter(customer=request.user, is_active=False).order_by('-end_time').first()
+@staff_member_required(login_url='login')
+def staff_return_bike(request, rental_id):
+    if request.method != 'POST':
+        return redirect('dashboard')
+    with transaction.atomic():
+        rental = Rental.objects.select_for_update().filter(
+            pk=rental_id, staff_workflow=True, is_active=True,
+        ).first()
+        if not rental:
+            messages.error(request, 'This rental is not currently checked out.')
+            return redirect('dashboard')
+        rental.end_time = timezone.now()
+        rental.is_active = False
+        rental.total_cost = rental.calculate_cost()
+        rental.discount_amount = 0
+        rental.payment_status = 'due'
+        rental.save(update_fields=['end_time', 'is_active', 'total_cost', 'discount_amount', 'payment_status'])
+        if rental.bike_id:
+            bike = Bike.objects.select_for_update().get(pk=rental.bike_id)
+            bike.is_available = not bike.needs_maintenance
+            bike.save(update_fields=['is_available'])
+    messages.success(request, f'Return time recorded. Gross fee: KES {rental.total_cost}. Apply any discount and collect payment.')
+    return redirect('dashboard')
 
-    if request.method == "POST":
-        action = request.POST.get('action')
 
-        # START RIDE LOGIC
-        if action == "start" and not active_rental:
-            national_id = request.POST.get('national_id', '').strip()
-            registration_number = request.POST.get('reg_number', '').strip()
-            image_data = request.POST.get('captured_image', '')
-            photo_file = None
-            if not national_id or not registration_number or len(national_id) > 20 or len(registration_number) > 50:
-                messages.error(request, "Enter a National ID (up to 20 characters) and registration number (up to 50 characters).")
-                return redirect('dashboard')
-            if not image_data:
-                messages.error(request, "Capture a verification photo before starting a ride.")
-                return redirect('dashboard')
-            if image_data:
-                match = re.fullmatch(r'data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)', image_data)
-                try:
-                    if not match or len(image_data) > 7_000_000:
-                        raise ValueError
-                    photo_bytes = base64.b64decode(match.group(2), validate=True)
-                    if not photo_bytes or len(photo_bytes) > 5 * 1024 * 1024:
-                        raise ValueError
-                    with Image.open(BytesIO(photo_bytes)) as image:
-                        expected_format = {'jpeg': 'JPEG', 'png': 'PNG', 'webp': 'WEBP'}[match.group(1)]
-                        if image.format != expected_format or image.width > 4000 or image.height > 4000:
-                            raise ValueError
-                        image.verify()
-                except (ValueError, binascii.Error, UnidentifiedImageError, Image.DecompressionBombError, OSError):
-                    messages.error(request, "Photo must be a valid JPEG, PNG, or WebP image under 5 MB.")
-                    return redirect('dashboard')
-                ext = {'jpeg': 'jpg', 'png': 'png', 'webp': 'webp'}[match.group(1)]
-                photo_file = ContentFile(photo_bytes, name=f"id_{request.user.id}_{timezone.now():%Y%m%d%H%M%S}.{ext}")
-            try:
-                with transaction.atomic():
-                    selected_bike = Bike.objects.select_for_update().filter(is_available=True, needs_maintenance=False).order_by('pk').first()
-                    if selected_bike is None:
-                        messages.error(request, "Sorry, no bikes available at the moment!")
-                        return redirect('dashboard')
-                    Rental.objects.create(customer=request.user, bike=selected_bike,
-                        national_id=national_id, registration_number=registration_number,
-                        student_photo=photo_file, start_time=timezone.now(), is_active=True)
-                    selected_bike.is_available = False
-                    selected_bike.save(update_fields=['is_available'])
-                messages.success(request, f"Ride started with Bike {selected_bike.bike_number}!")
-            except (IntegrityError, OperationalError):
-                messages.error(request, "A ride is already active for your account or the selected bike. Refresh and try again.")
-
-        # STOP RIDE LOGIC
-        elif action == "stop" and active_rental:
-            with transaction.atomic():
-                active_rental = Rental.objects.select_for_update().filter(
-                    pk=active_rental.pk, customer=request.user, is_active=True
-                ).first()
-                if active_rental:
-                    active_rental.end_time = timezone.now()
-                    active_rental.is_active = False
-                    active_rental.total_cost = active_rental.calculate_cost()
-                    active_rental.save(update_fields=['end_time', 'is_active', 'total_cost'])
-                    if active_rental.bike:
-                        active_rental.bike.is_available = not active_rental.bike.needs_maintenance
-                        active_rental.bike.save(update_fields=['is_available'])
-                    profile, _ = UserProfile.objects.get_or_create(user=request.user)
-                    profile.total_rides += 1
-                    profile.save(update_fields=['total_rides'])
-            if active_rental:
-                return redirect('receipt', rental_id=active_rental.pk)
-
+@staff_member_required(login_url='login')
+def staff_payment(request, rental_id):
+    rental = get_object_or_404(
+        Rental, pk=rental_id, staff_workflow=True, is_active=False,
+        documents_returned_at__isnull=True,
+    )
+    if request.method != 'POST':
+        return redirect('dashboard')
+    if rental.payment_status in ('paid', 'waived'):
+        messages.error(request, 'Payment is already settled. Return the documents to finish this rental.')
         return redirect('dashboard')
 
-    return render(request, 'rentals/dashboard.html', {
-        'active_rental': active_rental, 
-        'last_rental': last_rental,
-        'available_bikes_count': bikes_remaining
-    })
+    form = DiscountForm(request.POST)
+    action = request.POST.get('action')
+    if form.is_valid():
+        amount_to_pay = form.cleaned_data['amount_to_pay']
+        phone = form.cleaned_data['payment_phone'] or rental.rider_phone
+        if amount_to_pay > rental.total_cost:
+            form.add_error('amount_to_pay', 'Amount to pay cannot exceed the gross fee.')
+        elif action not in ('save_discount', 'send_stk'):
+            form.add_error(None, 'Choose save amount or send the STK prompt.')
+        elif action == 'send_stk' and not phone:
+            form.add_error('payment_phone', 'Enter the customer’s M-Pesa phone number.')
+        elif rental.payment_status == 'pending':
+            form.add_error(None, 'An STK request is pending. Wait for the customer’s response before changing the amount or retrying.')
+        else:
+            previous_status = rental.payment_status
+            previous_discount = rental.discount_amount
+            previous_phone = rental.payment_phone
+            rental.discount_amount = rental.total_cost - amount_to_pay
+            rental.payment_phone = phone
+            rental.is_paid = rental.amount_due == 0
+            send_push = action == 'send_stk' and rental.amount_due > 0
+            rental.payment_status = 'pending' if send_push else ('waived' if rental.amount_due == 0 else 'due')
+            rental.paid_at = timezone.now() if rental.is_paid else None
+            rental.payment_method = ''
+            rental.payment_reference = ''
+            rental.mpesa_result_desc = ('Sending STK prompt.' if send_push else
+                                        'Full discount; no payment due.' if rental.is_paid else '')
+            # Compare-and-set prevents two counter staff from sending duplicate prompts.
+            updated = Rental.objects.filter(
+                pk=rental.pk, payment_status=previous_status,
+                discount_amount=previous_discount, payment_phone=previous_phone,
+            ).update(
+                discount_amount=rental.discount_amount,
+                payment_phone=rental.payment_phone,
+                payment_status=rental.payment_status,
+                is_paid=rental.is_paid,
+                paid_at=rental.paid_at,
+                payment_method=rental.payment_method,
+                payment_reference=rental.payment_reference,
+                mpesa_result_desc=rental.mpesa_result_desc,
+            )
+            if updated != 1:
+                messages.error(request, 'This rental changed while you were updating it. Refresh and try again.')
+                return redirect('dashboard')
+            rental.refresh_from_db()
+            if send_push:
+                try:
+                    response = initiate_stk_push(phone, int(rental.amount_due), rental.pk)
+                except MpesaError as exc:
+                    rental.payment_status = 'failed'
+                    rental.mpesa_result_desc = str(exc)[:255]
+                    rental.save(update_fields=['payment_status', 'mpesa_result_desc'])
+                    messages.error(request, str(exc))
+                else:
+                    rental.payment_status = 'pending'
+                    rental.mpesa_checkout_request_id = response['CheckoutRequestID']
+                    rental.mpesa_merchant_request_id = response.get('MerchantRequestID', '')
+                    rental.mpesa_result_desc = response.get(
+                        'CustomerMessage', 'STK prompt sent. Ask the customer to approve it on their phone.'
+                    )[:255]
+                    rental.save(update_fields=[
+                        'payment_status', 'mpesa_checkout_request_id',
+                        'mpesa_merchant_request_id', 'mpesa_result_desc',
+                    ])
+                    messages.success(request, 'STK prompt sent. The customer must approve it on their phone.')
+            else:
+                messages.success(request, 'Amount saved. The discount is shown next to the gross fee.')
+            return redirect('dashboard')
+
+    for errors in form.errors.values():
+        for error in errors:
+            messages.error(request, error)
+    return redirect('dashboard')
 
 
-# --- 3. STUDENT PROFILE & HISTORY ---
-@login_required
-def profile(request):
-    ride_history = Rental.objects.filter(customer=request.user, is_active=False).order_by('-end_time')
-    totals = ride_history.aggregate(
-        paid=Sum('total_cost', filter=Q(is_paid=True)),
-        outstanding=Sum('total_cost', filter=Q(is_paid=False)),
-    )
-    total_spent = totals['paid'] or 0
-    
-    return render(request, 'rentals/profile.html', {
-        'ride_history': ride_history,
-        'total_spent': total_spent,
-        'outstanding_total': totals['outstanding'] or 0,
-    })
+@staff_member_required(login_url='login')
+def staff_finish_rental(request, rental_id):
+    if request.method != 'POST':
+        return redirect('dashboard')
+    with transaction.atomic():
+        rental = Rental.objects.select_for_update().filter(
+            pk=rental_id, staff_workflow=True, is_active=False,
+            documents_returned_at__isnull=True,
+        ).first()
+        if not rental:
+            messages.error(request, 'This rental is already closed or was not found.')
+            return redirect('dashboard')
+        if rental.payment_status not in ('paid', 'waived'):
+            messages.error(request, 'Collect the fee or apply a full discount before returning the documents.')
+            return redirect('dashboard')
+        rental.documents_returned_at = timezone.now()
+        rental.save(update_fields=['documents_returned_at'])
+    messages.success(request, f'Documents recorded as returned to {rental.rider_name}. Rental closed.')
+    return redirect('dashboard')
 
 
-# --- 4. DIGITAL RECEIPT ---
-@login_required
-def receipt(request, rental_id):
-    # Security: Ensure students can ONLY see their own receipts
-    rental = get_object_or_404(Rental, id=rental_id, customer=request.user)
-    return render(request, 'rentals/receipt.html', {'rental': rental})
+@csrf_exempt
+def mpesa_callback(request):
+    if request.method != 'POST':
+        return JsonResponse({'ResultCode': 1, 'ResultDesc': 'POST required'}, status=405)
+    try:
+        payload = json.loads(request.body)
+        callback = payload['Body']['stkCallback']
+        checkout_id = callback['CheckoutRequestID']
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return JsonResponse({'ResultCode': 1, 'ResultDesc': 'Invalid callback'})
+
+    with transaction.atomic():
+        rental = Rental.objects.select_for_update().filter(
+            staff_workflow=True, mpesa_checkout_request_id=checkout_id,
+        ).first()
+        if rental and rental.payment_status not in ('paid', 'waived'):
+            try:
+                result_code = int(callback.get('ResultCode'))
+            except (TypeError, ValueError):
+                result_code = None
+            rental.mpesa_result_desc = str(callback.get('ResultDesc', ''))[:255]
+            if result_code == 0 and rental.payment_status == 'pending':
+                metadata_block = callback.get('CallbackMetadata') or {}
+                items = metadata_block.get('Item', []) if isinstance(metadata_block, dict) else []
+                if not isinstance(items, list):
+                    items = []
+                metadata = {item.get('Name'): item.get('Value') for item in items if isinstance(item, dict)}
+                try:
+                    paid_amount = int(metadata['Amount'])
+                    receipt = str(metadata['MpesaReceiptNumber'])
+                except (KeyError, TypeError, ValueError):
+                    rental.payment_status = 'failed'
+                    rental.mpesa_result_desc = 'Successful callback was missing amount or receipt details.'
+                else:
+                    if paid_amount == int(rental.amount_due):
+                        rental.payment_status = 'paid'
+                        rental.is_paid = True
+                        rental.paid_at = timezone.now()
+                        rental.payment_method = 'mpesa'
+                        rental.payment_reference = receipt[:100]
+                    else:
+                        rental.payment_status = 'failed'
+                        rental.mpesa_result_desc = 'Callback amount did not match the rental amount due.'
+            elif result_code not in (0, None):
+                rental.payment_status = 'failed'
+            rental.save(update_fields=[
+                'payment_status', 'is_paid', 'paid_at', 'payment_method',
+                'payment_reference', 'mpesa_result_desc',
+            ])
+    return JsonResponse({'ResultCode': 0, 'ResultDesc': 'Callback received'})
 
 
-@login_required
+@staff_member_required(login_url='login')
 def rental_photo(request, rental_id):
     rental = get_object_or_404(Rental, pk=rental_id)
-    if rental.customer_id != request.user.id and not request.user.is_staff:
-        raise Http404
     if not rental.student_photo:
         raise Http404
     content_type = mimetypes.guess_type(rental.student_photo.name)[0] or 'application/octet-stream'
     return FileResponse(rental.student_photo.open('rb'), content_type=content_type)
-
-
-# --- 5. MONTHLY LEADERBOARD ---
-@login_required
-def leaderboard(request):
-    now = timezone.now()
-    # Ranks by total time spent riding this month
-    top_riders = User.objects.annotate(
-        total_time=Sum(
-            ExpressionWrapper(
-                F('rentals__end_time') - F('rentals__start_time'),
-                output_field=fields.DurationField()
-            ),
-            filter=Q(rentals__start_time__month=now.month, rentals__is_active=False)
-        )
-    ).filter(total_time__isnull=False).order_by('-total_time')[:10]
-
-    return render(request, 'rentals/leaderboard.html', {
-        'top_riders': top_riders,
-        'current_month': now.strftime('%B %Y')
-    })

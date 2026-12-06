@@ -3,7 +3,7 @@ from django.utils.html import format_html
 from django.utils import timezone
 from django.urls import reverse
 from django.db.models import Sum, Q
-from .models import Bike, Rental, UserProfile, BikeMaintenanceRecord
+from .models import Bike, Rental, BikeMaintenanceRecord
 
 class BikeMaintenanceInline(admin.TabularInline):
     model = BikeMaintenanceRecord
@@ -44,9 +44,9 @@ class RentalAdmin(admin.ModelAdmin):
     """Monitor active rides and student identity verification."""
     # CHANGED: 'user' -> 'customer' and 'reg_number' -> 'registration_number' 
     # to match your Rental model fields and fix admin.E108
-    list_display = ('id_photo_thumbnail', 'customer', 'registration_number', 'bike', 'start_time', 'is_active', 'total_cost', 'is_paid')
+    list_display = ('rider_name', 'rider_phone', 'customer', 'registration_number', 'bike', 'start_time', 'is_active', 'total_cost', 'discount_amount', 'payment_status')
     list_filter = ('is_active', 'is_paid', 'payment_method', 'start_time')
-    search_fields = ('customer__username', 'registration_number', 'national_id')
+    search_fields = ('rider_name', 'rider_phone', 'customer__username', 'registration_number', 'national_id', 'payment_reference')
     readonly_fields = ('start_time', 'end_time', 'total_cost', 'paid_at', 'id_photo_large')
     actions = ('mark_selected_as_paid',)
 
@@ -63,19 +63,22 @@ class RentalAdmin(admin.ModelAdmin):
     def save_model(self, request, obj, form, change):
         if obj.is_paid and not obj.paid_at:
             obj.paid_at = timezone.now()
+            obj.payment_status = 'paid'
         elif not obj.is_paid:
             obj.paid_at = None
+            if obj.payment_status == 'paid':
+                obj.payment_status = 'due'
         super().save_model(request, obj, form, change)
     
     fieldsets = (
         ('Student Identity', {
-            'fields': ('customer', 'national_id', 'registration_number', 'id_photo_large')
+            'fields': ('customer', 'rider_name', 'rider_phone', 'national_id', 'registration_number', 'documents_received', 'documents_returned_at', 'id_photo_large')
         }),
         ('Ride Details', {
             'fields': ('bike', 'start_time', 'end_time', 'is_active')
         }),
         ('Billing', {
-            'fields': ('total_cost', 'is_paid', 'paid_at', 'payment_method', 'payment_reference')
+            'fields': ('total_cost', 'discount_amount', 'payment_status', 'is_paid', 'paid_at', 'payment_method', 'payment_phone', 'payment_reference', 'mpesa_result_desc')
         }),
     )
 
@@ -91,7 +94,7 @@ class RentalAdmin(admin.ModelAdmin):
 
     @admin.action(description="Mark completed rentals as paid")
     def mark_selected_as_paid(self, request, queryset):
-        queryset.filter(is_active=False, is_paid=False).update(is_paid=True, paid_at=timezone.now())
+        queryset.filter(is_active=False, is_paid=False).update(is_paid=True, payment_status='paid', paid_at=timezone.now())
 
     @admin.display(description="Captured Verification Photo")
     def id_photo_large(self, obj):
@@ -102,8 +105,3 @@ class RentalAdmin(admin.ModelAdmin):
                 reverse('rental_photo', args=[obj.pk])
             )
         return "No Photo Uploaded"
-
-@admin.register(UserProfile)
-class UserProfileAdmin(admin.ModelAdmin):
-    list_display = ('user', 'phone_number', 'total_rides')
-    search_fields = ('user__username', 'phone_number')

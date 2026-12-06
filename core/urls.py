@@ -3,15 +3,12 @@ from django.urls import path, include
 from django.contrib.auth import views as auth_views
 from django.conf import settings
 from django.conf.urls.static import static
+from rentals.forms import StaffAuthenticationForm
 
 # Importing all views created for the Bike Rental System
 from rentals.views import (
-    dashboard, 
-    register, 
-    receipt, 
-    profile, 
-    leaderboard,
-    rental_photo,
+    work_dashboard, staff_checkout, staff_return_bike, staff_payment,
+    staff_finish_rental, mpesa_callback, rental_photo,
 )
 
 urlpatterns = [
@@ -19,15 +16,16 @@ urlpatterns = [
     path('admin/', admin.site.urls),
 
     # 2. Core Application Logic
-    path('', dashboard, name='dashboard'),
-    path('register/', register, name='register'),
-    path('profile/', profile, name='profile'),
-    path('receipt/<int:rental_id>/', receipt, name='receipt'),
-    path('leaderboard/', leaderboard, name='leaderboard'),
+    path('', work_dashboard, name='dashboard'),
+    path('checkout/', staff_checkout, name='staff_checkout'),
+    path('rentals/<int:rental_id>/return/', staff_return_bike, name='staff_return_bike'),
+    path('rentals/<int:rental_id>/payment/', staff_payment, name='staff_payment'),
+    path('rentals/<int:rental_id>/finish/', staff_finish_rental, name='staff_finish_rental'),
+    path('payments/mpesa/callback/', mpesa_callback, name='mpesa_callback'),
     path('rentals/<int:rental_id>/photo/', rental_photo, name='rental_photo'),
 
     # 3. Authentication (Login/Logout)
-    path('login/', auth_views.LoginView.as_view(template_name='rentals/login.html'), name='login'),
+    path('login/', auth_views.LoginView.as_view(template_name='rentals/login.html', authentication_form=StaffAuthenticationForm), name='login'),
     path('logout/', auth_views.LogoutView.as_view(next_page='login'), name='logout'),
 
     # 4. Password Reset Flow (Essential for Student Self-Service)

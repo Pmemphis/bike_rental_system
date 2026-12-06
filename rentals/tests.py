@@ -1,73 +1,124 @@
-import base64
-from io import BytesIO
-from PIL import Image
+import json
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import patch
+
 from django.contrib.auth.models import User
 from django.test import TestCase
 from django.utils import timezone
-from datetime import timedelta
-from .models import Bike, Rental, UserProfile
+
+from .models import Bike, Rental
 
 
-class RentalFlowTests(TestCase):
+class StaffCounterWorkflowTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create_user(username='student', password='safe-password-123')
+        self.staff = User.objects.create_user(username='counter', password='safe-password-123', is_staff=True)
         self.bike = Bike.objects.create(bike_number='BK-001')
-        self.client.force_login(self.user)
+        self.client.force_login(self.staff)
 
-    @staticmethod
-    def image_data_url():
-        buffer = BytesIO()
-        Image.new('RGB', (2, 2), 'white').save(buffer, format='JPEG')
-        return 'data:image/jpeg;base64,' + base64.b64encode(buffer.getvalue()).decode('ascii')
-
-    def test_start_ride_assigns_bike_and_saves_identity(self):
-        response = self.client.post('/', {
-            'action': 'start', 'national_id': '12345678', 'reg_number': 'S13/123/24',
-            'captured_image': self.image_data_url(),
+    def checkout(self):
+        response = self.client.post('/checkout/', {
+            'rider_name': 'Amina Example', 'rider_phone': '0712345678',
+            'bike': self.bike.pk, 'national_id': '12345678',
+            'registration_number': 'S13/123/24', 'documents_received': 'National ID, student card',
         })
-        rental = Rental.objects.get(customer=self.user)
+        return response, Rental.objects.get(rider_name='Amina Example')
+
+    def test_staff_checkout_records_documents_and_departure(self):
+        response, rental = self.checkout()
         self.bike.refresh_from_db()
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(rental.bike, self.bike)
-        self.assertTrue(rental.is_active)
+        self.assertTrue(rental.staff_workflow)
+        self.assertIsNone(rental.customer)
+        self.assertIsNotNone(rental.start_time)
+        self.assertEqual(rental.documents_received, 'National ID, student card')
         self.assertFalse(self.bike.is_available)
-        self.assertTrue(rental.student_photo)
 
-    def test_start_rejects_invalid_photo(self):
-        self.client.post('/', {'action': 'start', 'national_id': '123', 'reg_number': 'S1',
-                               'captured_image': 'data:image/jpeg;base64,bad'})
-        self.assertFalse(Rental.objects.exists())
-        self.bike.refresh_from_db()
-        self.assertTrue(self.bike.is_available)
+    def test_non_staff_cannot_use_counter(self):
+        customer = User.objects.create_user(username='customer', password='safe-password-123')
+        self.client.force_login(customer)
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('/login/', response.url)
 
-    def test_start_rejects_missing_identity(self):
-        self.client.post('/', {'action': 'start', 'national_id': '', 'reg_number': ''})
-        self.assertFalse(Rental.objects.exists())
-
-    def test_stop_calculates_cost_updates_profile_and_preserves_maintenance(self):
-        self.bike.needs_maintenance = True
-        self.bike.is_available = False
-        self.bike.save()
-        rental = Rental.objects.create(customer=self.user, bike=self.bike,
-            national_id='123', registration_number='S1', start_time=timezone.now() - timedelta(hours=1))
-        response = self.client.post('/', {'action': 'stop'})
+    def test_return_records_time_and_gross_fee(self):
+        _, rental = self.checkout()
+        rental.start_time = timezone.now() - timedelta(hours=2)
+        rental.save(update_fields=['start_time'])
+        response = self.client.post(f'/rentals/{rental.pk}/return/')
         rental.refresh_from_db()
         self.bike.refresh_from_db()
-        self.assertRedirects(response, f'/receipt/{rental.pk}/')
+        self.assertEqual(response.status_code, 302)
         self.assertFalse(rental.is_active)
-        self.assertEqual(str(rental.total_cost), '71.17')
-        self.assertFalse(self.bike.is_available)
-        self.assertEqual(UserProfile.objects.get(user=self.user).total_rides, 1)
+        self.assertIsNotNone(rental.end_time)
+        self.assertEqual(rental.total_cost, rental.calculate_cost())
+        self.assertTrue(self.bike.is_available)
 
-    def test_receipt_is_private_to_owner(self):
-        other = User.objects.create_user(username='other', password='safe-password-123')
-        rental = Rental.objects.create(customer=other, national_id='123', registration_number='S2', is_active=False)
-        response = self.client.get(f'/receipt/{rental.pk}/')
-        self.assertEqual(response.status_code, 404)
+    def test_discount_is_recorded_and_amount_due_is_shown(self):
+        _, rental = self.checkout()
+        rental.is_active = False
+        rental.end_time = timezone.now()
+        rental.total_cost = Decimal('100')
+        rental.save()
+        self.client.post(f'/rentals/{rental.pk}/payment/', {
+            'amount_to_pay': '75', 'payment_phone': '0712345678', 'action': 'save_discount',
+        })
+        rental.refresh_from_db()
+        self.assertEqual(rental.discount_amount, Decimal('25'))
+        self.assertEqual(rental.amount_due, Decimal('75'))
+        self.assertEqual(rental.payment_status, 'due')
 
-    def test_cost_has_minimum_and_rounds_to_cents(self):
-        rental = Rental(customer=self.user, national_id='123', registration_number='S3',
-                        start_time=timezone.now(), end_time=timezone.now() + timedelta(seconds=1))
-        self.assertEqual(str(rental.calculate_cost()), '10.00')
-        rental.end_time = rental.start_time + timedelta(minutes=61)
-        self.assertEqual(str(rental.calculate_cost()), '71.17')
+    @patch('rentals.views.initiate_stk_push')
+    def test_stk_callback_marks_matching_amount_paid(self, mock_push):
+        _, rental = self.checkout()
+        rental.is_active = False
+        rental.end_time = timezone.now()
+        rental.total_cost = Decimal('100')
+        rental.save()
+        mock_push.return_value = {
+            'ResponseCode': '0', 'CheckoutRequestID': 'ws_CO_123',
+            'MerchantRequestID': 'merchant-123', 'CustomerMessage': 'Prompt sent',
+        }
+        self.client.post(f'/rentals/{rental.pk}/payment/', {
+            'amount_to_pay': '80', 'payment_phone': '0712345678', 'action': 'send_stk',
+        })
+        rental.refresh_from_db()
+        self.assertEqual(rental.payment_status, 'pending')
+        self.client.post('/payments/mpesa/callback/', data=json.dumps({
+            'Body': {'stkCallback': {
+                'CheckoutRequestID': 'ws_CO_123', 'ResultCode': 0, 'ResultDesc': 'Success',
+                'CallbackMetadata': {'Item': [
+                    {'Name': 'Amount', 'Value': 80},
+                    {'Name': 'MpesaReceiptNumber', 'Value': 'QWE123ABC'},
+                ]},
+            }},
+        }), content_type='application/json')
+        rental.refresh_from_db()
+        self.assertEqual(rental.payment_status, 'paid')
+        self.assertTrue(rental.is_paid)
+        self.assertEqual(rental.payment_reference, 'QWE123ABC')
+
+    def test_documents_cannot_be_returned_before_payment(self):
+        _, rental = self.checkout()
+        rental.is_active = False
+        rental.end_time = timezone.now()
+        rental.total_cost = Decimal('100')
+        rental.save()
+        self.client.post(f'/rentals/{rental.pk}/finish/')
+        rental.refresh_from_db()
+        self.assertIsNone(rental.documents_returned_at)
+
+    def test_zero_balance_full_discount_allows_close(self):
+        _, rental = self.checkout()
+        rental.is_active = False
+        rental.end_time = timezone.now()
+        rental.total_cost = Decimal('100')
+        rental.save()
+        self.client.post(f'/rentals/{rental.pk}/payment/', {
+            'amount_to_pay': '0', 'payment_phone': '', 'action': 'save_discount',
+        })
+        rental.refresh_from_db()
+        self.assertEqual(rental.payment_status, 'waived')
+        self.client.post(f'/rentals/{rental.pk}/finish/')
+        rental.refresh_from_db()
+        self.assertIsNotNone(rental.documents_returned_at)

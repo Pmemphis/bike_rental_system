@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bike Counter</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+<nav class="navbar navbar-dark bg-dark">
+    <div class="container">
+        <a class="navbar-brand" href="{% url 'dashboard' %}">Bike Rental Counter</a>
+        <div class="d-flex gap-3 align-items-center text-white">
+            <span>{{ request.user.get_full_name|default:request.user.username }}</span>
+            <a class="btn btn-sm btn-outline-light" href="{% url 'admin:index' %}">Fleet Admin</a>
+            <form method="post" action="{% url 'logout' %}" class="m-0">{% csrf_token %}<button class="btn btn-sm btn-outline-light">Log out</button></form>
+        </div>
+    </div>
+</nav>
+
+<main class="container py-4">
+    {% for message in messages %}<div class="alert {% if message.tags == 'error' %}alert-danger{% else %}alert-{{ message.tags|default:'info' }}{% endif %}">{{ message }}</div>{% endfor %}
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <div><h1 class="h3 mb-1">Staff counter</h1><p class="text-muted mb-0">Check bikes out, record returns, collect payment, then return held documents.</p><p class="small text-muted mb-0">Fee: KES 70 per hour, charged by started minute and rounded to the nearest shilling; KES 10 minimum.</p></div>
+        <span class="badge text-bg-primary fs-6">{{ available_bikes_count }} bikes ready</span>
+    </div>
+
+    <section class="card shadow-sm mb-4" id="checkout">
+        <div class="card-header fw-semibold">1. Check out a bike</div>
+        <div class="card-body">
+            <form method="post" action="{% url 'staff_checkout' %}">
+                {% csrf_token %}
+                <div class="row g-3">
+                    {% for field in checkout_form %}
+                    <div class="col-md-{% if field.name == 'documents_received' %}12{% else %}6{% endif %}">
+                        <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+                        {{ field }}
+                        {% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+                    </div>
+                    {% endfor %}
+                </div>
+                <p class="small text-muted mt-3 mb-2">Record the documents physically taken from the customer. Departure time is saved when you submit.</p>
+                <button class="btn btn-primary">Record departure and issue bike</button>
+            </form>
+        </div>
+    </section>
+
+    <section class="card shadow-sm mb-4">
+        <div class="card-header fw-semibold">2. Bikes currently out <span class="badge text-bg-secondary">{{ active_rentals|length }}</span></div>
+        <div class="card-body p-0">
+            {% for rental in active_rentals %}
+            <div class="p-3 border-bottom">
+                <div class="d-flex flex-wrap justify-content-between gap-3">
+                    <div>
+                        <h2 class="h5 mb-1">{{ rental.rider_name }} · Bike {{ rental.bike.bike_number|default:"Bike removed" }}</h2>
+                        <div class="text-muted">{{ rental.rider_phone }} · Departed {{ rental.start_time|date:"d M Y, H:i:s" }}</div>
+                        <div class="small mt-2">National ID: {{ rental.national_id }} · Registration: {{ rental.registration_number }}</div>
+                        <div class="small">Documents held: {{ rental.documents_received }}</div>
+                    </div>
+                    <form method="post" action="{% url 'staff_return_bike' rental.id %}" class="align-self-center">
+                        {% csrf_token %}<button class="btn btn-success">Record bike return</button>
+                    </form>
+                </div>
+            </div>
+            {% empty %}<p class="text-muted p-3 mb-0">No bikes are currently checked out.</p>{% endfor %}
+        </div>
+    </section>
+
+    <section class="card shadow-sm">
+        <div class="card-header fw-semibold">3. Payment and document return</div>
+        <div class="card-body p-0">
+            {% for rental in awaiting_close %}
+            <article class="p-3 border-bottom">
+                <div class="d-flex flex-wrap justify-content-between gap-3">
+                    <div>
+                        <h2 class="h5 mb-1">{{ rental.rider_name }} · Bike {{ rental.bike.bike_number|default:"Bike removed" }}</h2>
+                        <p class="mb-1">Out {{ rental.start_time|date:"d M Y, H:i:s" }} · Returned {{ rental.end_time|date:"d M Y, H:i:s" }}</p>
+                        <p class="mb-1">Duration: {{ rental.calculate_duration }} minutes</p>
+                        <p class="mb-1">Gross fee: <strong>KES {{ rental.total_cost }}</strong> · Discount: <strong>KES {{ rental.discount_amount }}</strong> · Due: <strong>KES {{ rental.amount_due }}</strong></p>
+                        <p class="small text-muted mb-0">Documents held: {{ rental.documents_received }}</p>
+                        <p class="small mb-0">Payment status: {{ rental.get_payment_status_display }}{% if rental.mpesa_result_desc %} · {{ rental.mpesa_result_desc }}{% endif %}</p>
+                        {% if rental.payment_reference %}<p class="small mb-0">M-Pesa receipt: {{ rental.payment_reference }}</p>{% endif %}
+                    </div>
+                    {% if rental.payment_status == 'paid' or rental.payment_status == 'waived' %}
+                    <form method="post" action="{% url 'staff_finish_rental' rental.id %}" class="align-self-center">
+                        {% csrf_token %}<p class="small text-muted">Hand the listed documents back to the customer, then confirm.</p><button class="btn btn-success">Confirm documents returned &amp; close</button>
+                    </form>
+                    {% else %}
+                    <form method="post" action="{% url 'staff_payment' rental.id %}" class="align-self-center" style="min-width: 290px">
+                        {% csrf_token %}
+                        <label class="form-label" for="amount-{{ rental.id }}">Amount customer should pay (KES)</label>
+                        <input class="form-control mb-2" id="amount-{{ rental.id }}" type="number" name="amount_to_pay" min="0" max="{{ rental.total_cost }}" step="1" value="{{ rental.payment_form.amount_to_pay.value|default:rental.amount_due }}" required {% if rental.payment_status == 'pending' %}disabled{% endif %}>
+                        <div class="small mb-2">Discount applied: KES {{ rental.discount_amount }}</div>
+                        <label class="form-label" for="phone-{{ rental.id }}">M-Pesa number</label>
+                        <input class="form-control mb-2" id="phone-{{ rental.id }}" type="tel" name="payment_phone" value="{{ rental.payment_form.payment_phone.value|default:rental.rider_phone }}" placeholder="0712345678" {% if rental.payment_status == 'pending' %}disabled{% endif %}>
+                        <div class="d-flex gap-2">
+                            <button class="btn btn-outline-secondary" name="action" value="save_discount" {% if rental.payment_status == 'pending' %}disabled{% endif %}>Save discount</button>
+                            <button class="btn btn-primary" name="action" value="send_stk" {% if rental.payment_status == 'pending' %}disabled{% endif %}>Send STK Push</button>
+                        </div>
+                        {% if rental.payment_status == 'pending' %}<div class="small text-primary mt-2">Waiting for the customer to approve the prompt. Refresh this page after approval.</div>{% endif %}
+                    </form>
+                    {% endif %}
+                </div>
+            </article>
+            {% empty %}<p class="text-muted p-3 mb-0">No returned bikes are waiting for payment or document return.</p>{% endfor %}
+        </div>
+    </section>
+</main>
+</body>
+</html>
