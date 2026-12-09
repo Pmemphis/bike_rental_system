@@ -8,7 +8,8 @@ from rentals.forms import StaffAuthenticationForm
 from rentals.views import (
     work_dashboard, staff_checkout, staff_return_bike, staff_payment,
     staff_finish_rental, mpesa_callback, rental_photo, manager_portal,
-    manager_add_bike, manager_set_maintenance,
+    manager_add_bike, manager_set_maintenance, manager_create_staff,
+    manager_set_staff_active,
 )
 
 urlpatterns = [
@@ -17,6 +18,8 @@ urlpatterns = [
     path('manager/', manager_portal, name='manager_portal'),
     path('manager/bikes/add/', manager_add_bike, name='manager_add_bike'),
     path('manager/bikes/<int:bike_id>/maintenance/', manager_set_maintenance, name='manager_set_maintenance'),
+    path('manager/staff/create/', manager_create_staff, name='manager_create_staff'),
+    path('manager/staff/<int:user_id>/status/', manager_set_staff_active, name='manager_set_staff_active'),
     path('checkout/', staff_checkout, name='staff_checkout'),
     path('rentals/<int:rental_id>/return/', staff_return_bike, name='staff_return_bike'),
     path('rentals/<int:rental_id>/payment/', staff_payment, name='staff_payment'),

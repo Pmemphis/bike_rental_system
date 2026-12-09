@@ -33,6 +33,23 @@
             {% else %}<form method="post" action="{% url 'manager_set_maintenance' bike.id %}">{% csrf_token %}<input type="hidden" name="action" value="mark"><button class="btn btn-sm btn-outline-danger">Mark for maintenance</button></form>{% endif %}
         </td></tr>{% empty %}<tr><td colspan="3" class="text-muted">No bikes in the fleet yet.</td></tr>{% endfor %}</tbody></table></div>
     </div></section>
+    <section class="card mb-4"><div class="card-header"><div class="section-title"><span class="step-number">+</span><span class="fw-bold">Staff access<span class="section-caption">Create counter logins and suspend accounts when access should end.</span></span></div></div><div class="card-body">
+        <form method="post" action="{% url 'manager_create_staff' %}" class="row g-3 mb-4">{% csrf_token %}
+            <div class="col-12 col-md-2"><label class="form-label" for="{{ staff_form.username.id_for_label }}">Username</label>{{ staff_form.username }}{% for error in staff_form.username.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}</div>
+            <div class="col-6 col-md-2"><label class="form-label" for="{{ staff_form.first_name.id_for_label }}">First name</label>{{ staff_form.first_name }}</div>
+            <div class="col-6 col-md-2"><label class="form-label" for="{{ staff_form.last_name.id_for_label }}">Last name</label>{{ staff_form.last_name }}</div>
+            <div class="col-12 col-md-2"><label class="form-label" for="{{ staff_form.email.id_for_label }}">Email</label>{{ staff_form.email }}</div>
+            <div class="col-6 col-md-2"><label class="form-label" for="{{ staff_form.password1.id_for_label }}">Password</label>{{ staff_form.password1 }}</div>
+            <div class="col-6 col-md-2"><label class="form-label" for="{{ staff_form.password2.id_for_label }}">Confirm</label>{{ staff_form.password2 }}</div>
+            {% for error in staff_form.password1.errors %}<div class="col-12 text-danger small">{{ error }}</div>{% endfor %}
+            {% for error in staff_form.password2.errors %}<div class="col-12 text-danger small">{{ error }}</div>{% endfor %}
+            {% for error in staff_form.non_field_errors %}<div class="col-12 text-danger small">{{ error }}</div>{% endfor %}
+            <div class="col-12"><button class="btn btn-primary">Create staff account</button></div>
+        </form>
+        <div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Staff member</th><th>Username</th><th>Status</th><th>Access</th></tr></thead><tbody>
+        {% for staff_user in staff_accounts %}<tr><td>{{ staff_user.get_full_name|default:'—' }}</td><td>{{ staff_user.username }}</td><td>{% if staff_user.is_active %}<span class="badge text-bg-success">Active</span>{% else %}<span class="badge text-bg-secondary">Suspended</span>{% endif %}</td><td><form method="post" action="{% url 'manager_set_staff_active' staff_user.id %}">{% csrf_token %}{% if staff_user.is_active %}<input type="hidden" name="action" value="suspend"><button class="btn btn-sm btn-outline-danger">Suspend access</button>{% else %}<input type="hidden" name="action" value="reactivate"><button class="btn btn-sm btn-outline-success">Reactivate</button>{% endif %}</form></td></tr>
+        {% empty %}<tr><td colspan="4" class="text-muted">No staff accounts yet. Create the first counter login above.</td></tr>{% endfor %}</tbody></table></div>
+    </div></section>
     <section class="card"><div class="card-header"><div class="section-title"><span class="step-number">↻</span><span class="fw-bold">Recent rentals<span class="section-caption">Latest 50 rides across the counter.</span></span></div></div><div class="table-responsive"><table class="table table-striped align-middle mb-0"><thead><tr><th>Customer</th><th>Bike</th><th>Departure</th><th>Return</th><th>Fee</th><th>Discount</th><th>Payment</th></tr></thead><tbody>
     {% for rental in rentals %}<tr><td>{{ rental.display_customer }}</td><td>{{ rental.bike.bike_number|default:'—' }}</td><td>{{ rental.start_time|date:'d M Y H:i' }}</td><td>{{ rental.end_time|date:'d M Y H:i'|default:'In progress' }}</td><td>KES {{ rental.total_cost|floatformat:0 }}</td><td>KES {{ rental.discount_amount|floatformat:0 }}</td><td>{{ rental.get_payment_status_display }}{% if rental.payment_method %} · {{ rental.get_payment_method_display }}{% endif %}</td></tr>
     {% empty %}<tr><td colspan="7" class="text-muted">No rentals recorded.</td></tr>{% endfor %}</tbody></table></div></section>

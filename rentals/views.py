@@ -2,6 +2,7 @@ import json
 import mimetypes
 
 from django.contrib import messages
+from django.contrib.auth import get_user_model
 from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth.decorators import user_passes_test
 from django.db import IntegrityError, OperationalError, transaction
@@ -11,9 +12,11 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
-from .forms import AdminBikeForm, DiscountForm, StaffCheckoutForm
+from .forms import AdminBikeForm, DiscountForm, StaffAccountCreationForm, StaffCheckoutForm
 from .models import Bike, Rental
 from .mpesa import MpesaError, initiate_stk_push
+
+User = get_user_model()
 
 
 @staff_member_required(login_url='login')
@@ -50,8 +53,11 @@ def manager_portal(request):
     fleet = Bike.objects.all().order_by('bike_number')
     active_bike_ids = set(Rental.objects.filter(staff_workflow=True, is_active=True).values_list('bike_id', flat=True))
     rentals = Rental.objects.filter(staff_workflow=True).select_related('bike').order_by('-start_time')[:50]
+    staff_accounts = User.objects.filter(is_staff=True, is_superuser=False).order_by('username')
     return render(request, 'rentals/manager_portal.html', {
         'bike_form': AdminBikeForm(),
+        'staff_form': StaffAccountCreationForm(),
+        'staff_accounts': staff_accounts,
         'fleet': fleet,
         'active_bike_ids': active_bike_ids,
         'rentals': rentals,
@@ -62,6 +68,47 @@ def manager_portal(request):
         'today_gross': completed_today.aggregate(total=Sum('total_cost'))['total'] or 0,
         'today_collected': (paid_today['gross'] or 0) - (paid_today['discounts'] or 0),
     })
+
+
+@user_passes_test(lambda user: user.is_authenticated and user.is_superuser, login_url='login')
+def manager_create_staff(request):
+    if request.method != 'POST':
+        return redirect('manager_portal')
+    form = StaffAccountCreationForm(request.POST)
+    if form.is_valid():
+        staff_user = form.save(commit=False)
+        staff_user.is_staff = True
+        staff_user.is_active = True
+        staff_user.save()
+        messages.success(request, f'Staff account “{staff_user.username}” created and ready to sign in.')
+    else:
+        for field, errors in form.errors.items():
+            label = form.fields[field].label if field in form.fields else 'Staff account'
+            for error in errors:
+                messages.error(request, f'{label}: {error}')
+    return redirect('manager_portal')
+
+
+@user_passes_test(lambda user: user.is_authenticated and user.is_superuser, login_url='login')
+def manager_set_staff_active(request, user_id):
+    if request.method != 'POST':
+        return redirect('manager_portal')
+    if request.user.pk == user_id:
+        messages.error(request, 'You cannot suspend your own account.')
+        return redirect('manager_portal')
+    staff_user = get_object_or_404(User, pk=user_id, is_staff=True, is_superuser=False)
+    action = request.POST.get('action')
+    if action == 'suspend':
+        staff_user.is_active = False
+        staff_user.save(update_fields=['is_active'])
+        messages.success(request, f'Account “{staff_user.username}” suspended. They can no longer sign in.')
+    elif action == 'reactivate':
+        staff_user.is_active = True
+        staff_user.save(update_fields=['is_active'])
+        messages.success(request, f'Account “{staff_user.username}” reactivated.')
+    else:
+        messages.error(request, 'Unknown staff account action.')
+    return redirect('manager_portal')
 
 
 @user_passes_test(lambda user: user.is_authenticated and user.is_superuser, login_url='login')
