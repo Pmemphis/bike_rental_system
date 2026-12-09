@@ -54,4 +54,5 @@
     {% for rental in rentals %}<tr><td>{{ rental.display_customer }}</td><td>{{ rental.bike.bike_number|default:'—' }}</td><td>{{ rental.start_time|date:'d M Y H:i' }}</td><td>{{ rental.end_time|date:'d M Y H:i'|default:'In progress' }}</td><td>KES {{ rental.total_cost|floatformat:0 }}</td><td>KES {{ rental.discount_amount|floatformat:0 }}</td><td>{{ rental.get_payment_status_display }}{% if rental.payment_method %} · {{ rental.get_payment_method_display }}{% endif %}</td></tr>
     {% empty %}<tr><td colspan="7" class="text-muted">No rentals recorded.</td></tr>{% endfor %}</tbody></table></div></section>
 </main>
+{% include 'rentals/_company_footer.html' %}
 </body></html>

@@ -109,6 +109,7 @@
         </div>
     </section>
 </main>
+{% include 'rentals/_company_footer.html' %}
 <script>
 document.querySelectorAll('[data-gross]').forEach((amount) => {
     const discount = document.querySelector(`[data-discount-for="${amount.id}"]`);
